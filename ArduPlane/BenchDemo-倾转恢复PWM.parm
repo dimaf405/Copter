@@ -1,0 +1,9 @@
+# CUAV-X7: disable optional CAN tilt servos and use physical PWM1-4.
+# Back up parameters; remove propellers and disconnect actuator power before loading.
+# Reboot after writing. Keep existing servo calibration and CAN ESC settings.
+CAN_D2_CY_S_BM 0
+CAN_D2_CY_S_CAL 0
+SERVO1_FUNCTION 41
+SERVO2_FUNCTION 41
+SERVO3_FUNCTION 41
+SERVO4_FUNCTION 41
