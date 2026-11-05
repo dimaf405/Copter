@@ -6,6 +6,7 @@
 #include "AP_CyphalCAN_ServoProtocol.h"
 
 #include <AP_CANManager/AP_CANManager.h>
+#include <AP_CANManager/AP_CANSensor.h>
 #include <AP_Math/AP_Math.h>
 #include <AP_Logger/AP_Logger.h>
 #include <SRV_Channel/SRV_Channel.h>
@@ -15,6 +16,37 @@
 #include <stdio.h>
 
 extern const AP_HAL::HAL& hal;
+
+class AP_CyphalCAN::ServoAux : public CANSensor {
+public:
+    explicit ServoAux(AP_CyphalCAN &owner) : CANSensor("CYServoAux"), _owner(owner) {}
+
+    bool attach()
+    {
+        uint8_t driver_index;
+        if (!AP::can().register_11bit_driver(AP_CAN::Protocol::CyphalCAN, this, driver_index)) {
+            return false;
+        }
+        _driver = AP::can().get_driver(driver_index);
+        return _driver != nullptr;
+    }
+
+    bool attached() const { return _driver != nullptr; }
+
+    void handle_frame(AP_HAL::CANFrame &frame) override
+    {
+        _owner.handle_servo_frame(frame);
+    }
+
+    bool send(AP_HAL::CANFrame &frame)
+    {
+        return _driver != nullptr && _driver->write_aux_frame(frame, 1000);
+    }
+
+private:
+    AP_CyphalCAN &_owner;
+    AP_CANDriver *_driver = nullptr;
+};
 
 const AP_Param::GroupInfo AP_CyphalCAN::var_info[] = {
     // @Param: NODE
@@ -58,7 +90,7 @@ const AP_Param::GroupInfo AP_CyphalCAN::var_info[] = {
 
     // @Param: S_BM
     // @DisplayName: Standard CAN tilt servo mask
-    // @Description: Enable vendor standard-frame CAN servos on this driver's bus. Node IDs 1 to 4 follow physical SERVO1 to SERVO4 final PWM values. Zero disables the feature. Set node IDs separately with the vendor tool. FUNCTION=0 or PWM=0 stops sending positions but does not release servo torque.
+    // @Description: Enable vendor standard-frame CAN servos on the bus selected by S_AUX. Node IDs 1 to 4 follow physical SERVO1 to SERVO4 final PWM values. Zero disables the feature. Set node IDs separately with the vendor tool. FUNCTION=0 or PWM=0 stops sending positions but does not release servo torque.
     // @Bitmask: 0:SERVO1 node 1,1:SERVO2 node 2,2:SERVO3 node 3,3:SERVO4 node 4
     // @User: Advanced
     // @RebootRequired: True
@@ -125,6 +157,14 @@ const AP_Param::GroupInfo AP_CyphalCAN::var_info[] = {
     // @RebootRequired: True
     AP_GROUPINFO("S_SPAN", 13, AP_CyphalCAN, _servo_span, 1000),
 
+    // @Param: S_AUX
+    // @DisplayName: Tilt servos on a secondary CAN protocol
+    // @Description: Route only standard-frame servo commands and feedback through the bus whose CAN_Dn_PROTOCOL2 is 15. Its primary driver must support secondary protocols, such as DroneCAN. All devices on that bus must use the same bitrate. Zero uses this CyphalCAN driver's own bus. ESC traffic always uses this driver's own bus.
+    // @Values: 0:Own bus,1:Secondary protocol bus
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("S_AUX", 14, AP_CyphalCAN, _servo_aux_enabled, 0),
+
     AP_GROUPEND
 };
 
@@ -164,10 +204,17 @@ void AP_CyphalCAN::init(uint8_t driver_index)
     _active_esc_base_id = _esc_base_id;
     _active_esc_mask = _esc_mask;
     _active_servo_mask = _servo_mask;
+    _active_servo_aux = _servo_aux_enabled;
     _active_servo_calibrated = _servo_calibrated == 1;
     _active_servo_span = _servo_span;
     for (uint8_t i = 0; i < 4; i++) {
         _active_servo_zero[i] = _servo_zero[i];
+    }
+    if (_active_servo_aux == 1 && _active_servo_mask > 0) {
+        _servo_aux = NEW_NOTHROW ServoAux(*this);
+        if (_servo_aux != nullptr) {
+            _servo_aux->attach();
+        }
     }
     snprintf(_thread_name, sizeof(_thread_name), "CyphalCAN_%u", driver_index);
     _initialized = hal.scheduler->thread_create(FUNCTOR_BIND_MEMBER(&AP_CyphalCAN::loop, void),
@@ -302,7 +349,7 @@ void AP_CyphalCAN::send_servos()
             continue;
         }
         AP_HAL::CANFrame frame;
-        if (AP_CyphalCAN_ServoProtocol::make_position(i + 1, targets[i], frame) && !send_frame(frame)) {
+        if (AP_CyphalCAN_ServoProtocol::make_position(i + 1, targets[i], frame) && !send_servo_frame(frame)) {
             WITH_SEMAPHORE(_state_sem);
             _servo_tx_failures++;
         }
@@ -320,7 +367,7 @@ void AP_CyphalCAN::poll_servos()
     const bool status = _servo_poll_count == 5;
     if ((_active_servo_mask & (1U << index)) != 0) {
         AP_HAL::CANFrame frame;
-        if (AP_CyphalCAN_ServoProtocol::make_read(index + 1, status, frame) && !send_frame(frame)) {
+        if (AP_CyphalCAN_ServoProtocol::make_read(index + 1, status, frame) && !send_servo_frame(frame)) {
             WITH_SEMAPHORE(_state_sem);
             _servo_tx_failures++;
         }
@@ -366,7 +413,15 @@ void AP_CyphalCAN::log_servos()
 #endif
 }
 
-void AP_CyphalCAN::handle_frame(const AP_HAL::CANFrame &frame)
+bool AP_CyphalCAN::send_servo_frame(AP_HAL::CANFrame &frame)
+{
+    if (_active_servo_aux != 0) {
+        return _active_servo_aux == 1 && _servo_aux != nullptr && _servo_aux->send(frame);
+    }
+    return send_frame(frame);
+}
+
+bool AP_CyphalCAN::handle_servo_frame(const AP_HAL::CANFrame &frame)
 {
     AP_CyphalCAN_ServoProtocol::Feedback servo_feedback;
     if (_active_servo_mask > 0 && _active_servo_mask <= 15 &&
@@ -391,6 +446,14 @@ void AP_CyphalCAN::handle_frame(const AP_HAL::CANFrame &frame)
             state.abort_code = servo_feedback.abort_code;
             break;
         }
+        return true;
+    }
+    return false;
+}
+
+void AP_CyphalCAN::handle_frame(const AP_HAL::CANFrame &frame)
+{
+    if (_active_servo_aux == 0 && handle_servo_frame(frame)) {
         return;
     }
     AP_CyphalCAN_Protocol::Feedback6160 status;
@@ -491,7 +554,7 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
     if (_source_node_id != _active_source_node_id ||
         _esc_base_id != _active_esc_base_id || _esc_mask != _active_esc_mask ||
         _servo_mask != _active_servo_mask || (_servo_calibrated == 1) != _active_servo_calibrated ||
-        _servo_span != _active_servo_span) {
+        _servo_span != _active_servo_span || _servo_aux_enabled != _active_servo_aux) {
         snprintf(reason, reason_len, "reboot required after parameter change");
         return false;
     }
@@ -520,8 +583,13 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
     const uint32_t now_ms = AP_HAL::millis();
     WITH_SEMAPHORE(_state_sem);
     if (_active_servo_mask < 0 || _active_servo_mask > 15 || _servo_calibrated < 0 || _servo_calibrated > 1 ||
-        _servo_rate_hz < 10 || _servo_rate_hz > 100) {
+        _servo_rate_hz < 10 || _servo_rate_hz > 100 || _active_servo_aux < 0 || _active_servo_aux > 1) {
         snprintf(reason, reason_len, "invalid CAN servo parameters");
+        return false;
+    }
+    if (_active_servo_aux == 1 && _active_servo_mask > 0 &&
+        (_servo_aux == nullptr || !_servo_aux->attached())) {
+        snprintf(reason, reason_len, "CAN servo secondary protocol unavailable");
         return false;
     }
     for (uint8_t i = 0; i < 4; i++) {

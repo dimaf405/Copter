@@ -54,6 +54,8 @@ private:
     void send_servos();
     void poll_servos();
     void log_servos();
+    bool handle_servo_frame(const AP_HAL::CANFrame &frame);
+    bool send_servo_frame(AP_HAL::CANFrame &frame);
     void handle_frame(const AP_HAL::CANFrame &frame);
     bool send_frame(const AP_HAL::CANFrame &frame);
     bool read_frame(AP_HAL::CANFrame &frame, uint32_t timeout_us);
@@ -81,6 +83,9 @@ private:
     uint8_t _servo_poll_index = 0;
     uint8_t _servo_poll_count = 0;
     uint32_t _servo_tx_failures = 0;
+    class ServoAux;
+    ServoAux *_servo_aux = nullptr;
+    int8_t _active_servo_aux = 0;
 
     AP_Int16 _source_node_id;
     AP_Int16 _esc_base_id;
@@ -92,6 +97,7 @@ private:
     AP_Int16 _servo_rate_hz;
     AP_Int16 _servo_zero[4];
     AP_Int16 _servo_span;
+    AP_Int8 _servo_aux_enabled;
 };
 
 #endif // AP_CYPHALCAN_ENABLED

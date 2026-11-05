@@ -4,6 +4,10 @@ This driver implements the ESC message subset of `CyphalCAN协议-V1.0.2-2024`: 
 
 It optionally supports the separate vendor standard-frame protocol in `舵机CAN总线通信协议（标准帧）` on the same physical bus. Servo nodes 1 through 4 follow the final physical SERVO1 through SERVO4 output values, converted to signed angles. This is not a Cyphal servo or a general CANopen master. The feature defaults off; position output additionally requires explicit mechanical calibration confirmation. See [CAN servo calibration, setup and bus load testing](CAN倾转舵机-接入与负载测试.md). The protocol provides no documented torque-disable command or loss-of-communication action; stopping position commands does not guarantee torque release.
 
+The current CUAV-X7 setup uses CAN1 at 1 Mbit/s for the DroneCAN power module and GPS, and CAN2 at 500 kbit/s for eight ESCs and four tilt servos. Load `ArduPlane/BenchDemo-倾转CAN2.parm` and reboot to select `CAN_D2_CY_S_AUX=0`, disable the old CAN1 secondary protocol, and set ESC commands to 200 Hz and servo commands to 50 Hz. The preset starts with read-only servo feedback until calibration is confirmed. Flashing firmware does not replace stored routing parameters.
+
+The optional `S_AUX=1` route through `CAN_D1_PROTOCOL2=15` remains available for alternative wiring. Run `python3 libraries/AP_CyphalCAN/tests/can1_servo_sitl.py --preset ArduPlane/BenchDemo-倾转CAN2.parm` after building SITL Plane to check the current migration preset in read-only and calibrated modes. Running the script without `--preset` also checks the optional auxiliary route and feedback isolation.
+
 For X7 Pro flashing, Octa frame setup, motor mapping, and propeller-free bench testing, see [CUAV X7 Pro 使用与电机测试指南](CUAV-X7-Pro-八轴使用与电机测试.md).
 
 ## CUAV X7 Pro setup
