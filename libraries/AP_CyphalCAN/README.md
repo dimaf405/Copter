@@ -32,7 +32,11 @@ The driver reads ArduPilot motor functions 1 through 8 from `SRV_Channels`. Keep
 
 The driver sends zero throttle while disarmed, with the safety switch engaged, on emergency stop, or when motor output updates are older than 200 ms. Its pre-arm check requires selected ESCs to return recent 6160, 6161 and 7509 messages, CAN throttle source, zero output throttle, operational heartbeat, and no reported fault or running state. Feedback loss during flight does not trigger an automatic vehicle action. Motor stopping after a CAN cable break depends on the ESC firmware's throttle-loss timeout, which this document does not specify.
 
+Transmit queue admission is non-blocking. ESC frames expire one configured command period after admission (5 ms at 200 Hz); servo position and polling frames expire after 10 ms, including the optional auxiliary route. Missed scheduler slots are skipped while preserving the periodic schedule. Queue admission does not confirm on-wire delivery. Commands already queued when safety or output freshness changes can remain pending until their transmit deadline. A full queue is reported as a send failure and remains subject to the existing servo fault latch.
+
 ## Tests
+
+For the current CAN2 configuration, add `--check-timing` to `python3 libraries/AP_CyphalCAN/tests/can1_servo_sitl.py --preset ArduPlane/BenchDemo-倾转CAN2.parm`. This uses speedup 0.25 so SITL's physical-model sleep batching advances the simulated clock by less than an ESC period. Rates and gaps are converted to simulation time. After two wall-clock seconds of warmup, the complete ten-second capture window must receive 200 Hz ESC and 50 Hz servo traffic within 10%, with maximum gaps of 15 ms and 60 ms, including silence at the window boundaries. Run `python3 libraries/AP_CyphalCAN/tests/test_servo_timing.py` for the measurement regression checks. Use a physical CAN capture to validate target-board arbitration, queue expiry and wire timing.
 
 1. Run `./waf configure --board sitl`, `./waf --targets tests/test_protocol`, `./build/sitl/tests/test_protocol`, and `Tools/autotest/autotest.py --timeout 180 build.Copter test.CyphalCAN` for protocol and virtual-bus checks.
 2. Run `./waf configure --board CUAV-X7 && ./waf copter` for the target firmware. Restore the SITL configuration before running further SITL tests.

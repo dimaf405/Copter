@@ -17,6 +17,15 @@
 
 extern const AP_HAL::HAL& hal;
 
+namespace {
+void advance_deadline(uint64_t &deadline_us, uint64_t now_us, uint32_t interval_us)
+{
+    // Preserve the schedule phase and skip missed slots without catch-up bursts.
+    const uint64_t elapsed_periods = (now_us - deadline_us) / interval_us;
+    deadline_us += (elapsed_periods + 1U) * interval_us;
+}
+}
+
 class AP_CyphalCAN::ServoAux : public CANSensor {
 public:
     explicit ServoAux(AP_CyphalCAN &owner) : CANSensor("CYServoAux"), _owner(owner) {}
@@ -38,9 +47,9 @@ public:
         _owner.handle_servo_frame(frame);
     }
 
-    bool send(AP_HAL::CANFrame &frame)
+    bool send(AP_HAL::CANFrame &frame, uint32_t tx_timeout_us)
     {
-        return _driver != nullptr && _driver->write_aux_frame(frame, 1000);
+        return _driver != nullptr && _driver->write_aux_frame(frame, tx_timeout_us);
     }
 
 private:
@@ -266,14 +275,15 @@ void AP_CyphalCAN::SRV_push()
     _last_push_us = AP_HAL::micros();
 }
 
-bool AP_CyphalCAN::send_frame(const AP_HAL::CANFrame &frame)
+bool AP_CyphalCAN::send_frame(const AP_HAL::CANFrame &frame, uint32_t tx_timeout_us)
 {
     bool read_select = false;
     bool write_select = true;
-    const uint64_t deadline_us = AP_HAL::micros64() + 1000;
-    if (!_can_iface->select(read_select, write_select, &frame, deadline_us) || !write_select) {
+    // Do not spend a transmit slot waiting for queue space.
+    if (!_can_iface->select(read_select, write_select, &frame, AP_HAL::micros64()) || !write_select) {
         return false;
     }
+    const uint64_t deadline_us = AP_HAL::micros64() + tx_timeout_us;
     return _can_iface->send(frame, deadline_us, AP_HAL::CANIface::AbortOnError) == 1;
 }
 
@@ -308,6 +318,7 @@ void AP_CyphalCAN::send_throttle()
     }
 
     const uint16_t esc_mask = _active_esc_mask;
+    const uint32_t tx_timeout_us = 1000000U / constrain_int16(_esc_rate_hz, 50, 400);
     for (uint8_t group = 0; group < 2; group++) {
         uint16_t group_throttle[4] {};
         for (uint8_t i = 0; i < 4; i++) {
@@ -319,7 +330,7 @@ void AP_CyphalCAN::send_throttle()
         AP_HAL::CANFrame frame;
         if (AP_CyphalCAN_Protocol::make_throttle_frame(group, _active_source_node_id,
                                                         _transfer_id[group], group_throttle, frame) &&
-            send_frame(frame)) {
+            send_frame(frame, tx_timeout_us)) {
             _transfer_id[group] = (_transfer_id[group] + 1U) & 31U;
         }
     }
@@ -416,9 +427,9 @@ void AP_CyphalCAN::log_servos()
 bool AP_CyphalCAN::send_servo_frame(AP_HAL::CANFrame &frame)
 {
     if (_active_servo_aux != 0) {
-        return _active_servo_aux == 1 && _servo_aux != nullptr && _servo_aux->send(frame);
+        return _active_servo_aux == 1 && _servo_aux != nullptr && _servo_aux->send(frame, SERVO_TX_TIMEOUT_US);
     }
-    return send_frame(frame);
+    return send_frame(frame, SERVO_TX_TIMEOUT_US);
 }
 
 bool AP_CyphalCAN::handle_servo_frame(const AP_HAL::CANFrame &frame)
@@ -514,26 +525,32 @@ void AP_CyphalCAN::loop()
     uint64_t next_poll_us = next_tx_us;
     uint64_t next_log_us = next_tx_us;
     while (true) {
-        const uint64_t now_us = AP_HAL::micros64();
+        uint64_t now_us = AP_HAL::micros64();
         if (now_us >= next_tx_us) {
             send_throttle();
             const uint16_t rate_hz = constrain_int16(_esc_rate_hz, 50, 400);
-            next_tx_us = now_us + 1000000U / rate_hz;
+            now_us = AP_HAL::micros64();
+            advance_deadline(next_tx_us, now_us, 1000000U / rate_hz);
         }
         if (now_us >= next_servo_us) {
             send_servos();
-            next_servo_us = now_us + 1000000U / constrain_int16(_servo_rate_hz, 10, 100);
+            now_us = AP_HAL::micros64();
+            advance_deadline(next_servo_us, now_us, 1000000U / constrain_int16(_servo_rate_hz, 10, 100));
         }
         if (now_us >= next_poll_us) {
             poll_servos();
-            next_poll_us = now_us + 41666U;
+            now_us = AP_HAL::micros64();
+            advance_deadline(next_poll_us, now_us, 41666U);
         }
         if (now_us >= next_log_us) {
             log_servos();
-            next_log_us = now_us + 1000000U;
+            now_us = AP_HAL::micros64();
+            advance_deadline(next_log_us, now_us, 1000000U);
         }
 
-        const uint64_t remaining_us = next_tx_us > now_us ? next_tx_us - now_us : 0;
+        const uint64_t next_event_us = MIN(MIN(next_tx_us, next_servo_us), MIN(next_poll_us, next_log_us));
+        now_us = AP_HAL::micros64();
+        const uint64_t remaining_us = next_event_us > now_us ? next_event_us - now_us : 0;
         const uint32_t wait_us = uint32_t(MIN(remaining_us, uint64_t(1000)));
         AP_HAL::CANFrame frame;
         if (read_frame(frame, wait_us)) {

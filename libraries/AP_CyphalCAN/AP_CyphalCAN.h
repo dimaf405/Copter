@@ -28,6 +28,7 @@ private:
     static constexpr uint32_t STATUS_TIMEOUT_MS = 250;
     static constexpr uint32_t FEEDBACK_TIMEOUT_MS = 500;
     static constexpr uint32_t HEARTBEAT_TIMEOUT_MS = 3000;
+    static constexpr uint32_t SERVO_TX_TIMEOUT_US = 10000;
 
     struct ESCState {
         uint32_t status_ms;
@@ -57,7 +58,7 @@ private:
     bool handle_servo_frame(const AP_HAL::CANFrame &frame);
     bool send_servo_frame(AP_HAL::CANFrame &frame);
     void handle_frame(const AP_HAL::CANFrame &frame);
-    bool send_frame(const AP_HAL::CANFrame &frame);
+    bool send_frame(const AP_HAL::CANFrame &frame, uint32_t tx_timeout_us);
     bool read_frame(AP_HAL::CANFrame &frame, uint32_t timeout_us);
 
     const uint8_t _driver_index;
