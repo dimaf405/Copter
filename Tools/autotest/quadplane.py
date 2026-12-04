@@ -266,6 +266,110 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             self.disarm_vehicle(force=True)
             self.wait_ready_to_arm()
 
+    def BenchDemoTiltTravel(self):
+        """Sweep configured tilt travel without the legacy PWM endpoint gate."""
+        parameters = {
+            "Q_ENABLE": 1,
+            "Q_FRAME_CLASS": 3,
+            "Q_FRAME_TYPE": 15,
+            "Q_TILT_ENABLE": 1,
+            "Q_TILT_MASK": 15,
+            "CAN_P2_DRIVER": 2,
+            "CAN_D2_PROTOCOL": 15,
+            "CAN_D2_CY_ESC_BM": 255,
+            "BDEMO_ENABLE": 1,
+            "ARMING_REQUIRE": 1,
+            "ARMING_SKIPCHK": 0,
+        }
+        for channel in range(1, 5):
+            parameters["SERVO%u_FUNCTION" % channel] = 41
+            parameters["SERVO%u_REVERSED" % channel] = int(channel > 2)
+        for channel in range(5, 13):
+            parameters["SERVO%u_FUNCTION" % channel] = 0
+        for channel in range(13, 21):
+            parameters["SERVO%u_FUNCTION" % channel] = channel + 20
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".parm") as defaults:
+            defaults.write(''.join("%s %s\n" % item for item in parameters.items()))
+            defaults.flush()
+            self.customise_SITL_commandline([], defaults_filepath=defaults.name, wipe=True)
+        self.change_mode('MANUAL')
+        self.set_rc(3, 1000)
+        self.set_safetyswitch_off()
+
+        for limits in (((1000, 1900), (1000, 1900), (1100, 2000), (1100, 2000)),
+                       ((1480, 1520),) * 4):
+            for channel, (low, high) in enumerate(limits, 1):
+                self.set_parameters({"SERVO%u_MIN" % channel: low, "SERVO%u_MAX" % channel: high},
+                                    add_to_context=False)
+            self.delay_sim_time(2, reason="establish forward MANUAL outputs before bench entry")
+            self.drain_mav()
+            before = self.assert_receive_message('SERVO_OUTPUT_RAW', condition='SERVO_OUTPUT_RAW.port == 0')
+            entry_values = [getattr(before, 'servo%u_raw' % channel) for channel in range(1, 5)]
+            if limits[0] == (1480, 1520):
+                self.set_safetyswitch_on()
+            self.change_mode(27)
+            if limits[0] == (1480, 1520):
+                self.delay_sim_time(10, reason="safety must pause alignment instead of consuming it")
+                self.set_safetyswitch_off()
+            self.drain_mav()
+            start = self.get_sim_time()
+            previous = None
+            while self.get_sim_time_cached() - start < 7:
+                message = self.assert_receive_message('SERVO_OUTPUT_RAW', condition='SERVO_OUTPUT_RAW.port == 0')
+                progress = []
+                for channel, (low, high) in enumerate(limits, 1):
+                    value = getattr(message, 'servo%u_raw' % channel)
+                    progress.append(((value - low) if channel < 3 else (high - value)) / (high - low))
+                    elapsed = ((message.time_usec - before.time_usec) & 0xFFFFFFFF) * 1.0e-6
+                    if previous is None and abs(value - entry_values[channel - 1]) > (high - low) * elapsed / 8 + 2:
+                        raise NotAchievedException("Tilt %u jumped on bench entry: %u to %u in %.3fs" %
+                                                   (channel, entry_values[channel - 1], value, elapsed))
+                if previous is not None and any(value > old + 0.03 for value, old in zip(progress, previous)):
+                    raise NotAchievedException("Tilt did not return toward vertical on entry")
+                previous = progress
+            if max(previous) > 0.2:
+                raise NotAchievedException("Tilt alignment did not approach vertical")
+            self.delay_sim_time(1.5, reason="finish eight-second alignment and start the sweep")
+            self.drain_mav()
+            observed = [[] for _ in limits]
+            first_progress = None
+            checked_direction = False
+            start = self.get_sim_time()
+            while self.get_sim_time_cached() - start < 18:
+                message = self.assert_receive_message('SERVO_OUTPUT_RAW', condition='SERVO_OUTPUT_RAW.port == 0')
+                progress = []
+                for channel, (low, high) in enumerate(limits, 1):
+                    value = getattr(message, 'servo%u_raw' % channel)
+                    if not low <= value <= high:
+                        raise NotAchievedException("Tilt %u outside configured travel: %u" % (channel, value))
+                    observed[channel - 1].append(value)
+                    progress.append(((value - low) if channel < 3 else (high - value)) / (high - low))
+                if max(progress) - min(progress) > 0.05:
+                    raise NotAchievedException("Tilt channels did not sweep together")
+                if first_progress is None:
+                    first_progress = progress[0]
+                if not checked_direction and self.get_sim_time_cached() - start >= 3:
+                    if progress[0] - first_progress < 0.2:
+                        raise NotAchievedException("Tilt sweep did not start left increasing and right decreasing")
+                    checked_direction = True
+            for values, (low, high) in zip(observed, limits):
+                if max(values) - min(values) < 0.9 * (high - low):
+                    raise NotAchievedException("Tilt did not sweep configured travel")
+            if self.armed():
+                raise NotAchievedException("Servo demonstration armed the vehicle")
+            self.change_mode('MANUAL')
+
+        self.change_mode('QSTABILIZE')
+        start = self.get_sim_time()
+        while self.get_sim_time_cached() - start < 10:
+            message = self.assert_receive_message('SERVO_OUTPUT_RAW', condition='SERVO_OUTPUT_RAW.port == 0')
+            if all(abs(getattr(message, 'servo%u_raw' % channel) - (low if channel < 3 else high)) <= 2
+                   for channel, (low, high) in enumerate(limits, 1)):
+                break
+        else:
+            raise NotAchievedException("Normal VTOL tilt outputs did not reach the calibrated vertical endpoints")
+        self.change_mode('MANUAL')
+
     def TestMotorMask(self):
         """Check operation of output_motor_mask"""
         """copter tailsitters will add condition: or (int(self.get_parameter('Q_TAILSIT_MOTMX')) & 1)"""
@@ -3819,6 +3923,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             self.AHRSSwitchBackendResets,
             self.AirMode,
             self.TestMotorMask,
+            self.BenchDemoTiltTravel,
             self.PilotYaw,
             self.ParameterChecks,
             self.QAUTOTUNE,
