@@ -75,7 +75,6 @@ private:
     int16_t _active_esc_base_id = 0;
     int16_t _active_esc_mask = 0;
     int8_t _active_servo_mask = 0;
-    bool _active_servo_calibrated = false;
     int16_t _active_servo_zero[4] {};
     int16_t _active_servo_span = 1000;
     ServoState _servos[4] {};
@@ -94,7 +93,6 @@ private:
     AP_Int16 _pole_pairs;
     AP_Int16 _esc_mask;
     AP_Int8 _servo_mask;
-    AP_Int8 _servo_calibrated;
     AP_Int16 _servo_rate_hz;
     AP_Int16 _servo_zero[4];
     AP_Int16 _servo_span;

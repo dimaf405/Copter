@@ -99,19 +99,13 @@ const AP_Param::GroupInfo AP_CyphalCAN::var_info[] = {
 
     // @Param: S_BM
     // @DisplayName: Standard CAN tilt servo mask
-    // @Description: Enable vendor standard-frame CAN servos on the bus selected by S_AUX. Node IDs 1 to 4 follow physical SERVO1 to SERVO4 final PWM values. Zero disables the feature. Set node IDs separately with the vendor tool. FUNCTION=0 or PWM=0 stops sending positions but does not release servo torque.
+    // @Description: Enable vendor standard-frame CAN servos on the bus selected by S_AUX. Node IDs 1 to 4 follow physical SERVO1 to SERVO4 final PWM values. Zero disables the feature. Nonzero permits position control while disarmed when safety allows; complete mechanical calibration before use. Set node IDs separately with the vendor tool. FUNCTION=0 or PWM=0 stops sending positions but does not release servo torque.
     // @Bitmask: 0:SERVO1 node 1,1:SERVO2 node 2,2:SERVO3 node 3,3:SERVO4 node 4
     // @User: Advanced
     // @RebootRequired: True
     AP_GROUPINFO("S_BM", 6, AP_CyphalCAN, _servo_mask, 0),
 
-    // @Param: S_CAL
-    // @DisplayName: CAN tilt servo calibration confirmed
-    // @Description: Set to one only after checking new servo centers, direction and the entire configured travel without propellers or mechanical load. Enables position transmission for S_BM channels. Zero permits read-only feedback polling. This protocol has no documented torque-off or communication-loss action; stopping commands cannot guarantee torque release.
-    // @Values: 0:Read only,1:Calibration confirmed
-    // @User: Advanced
-    // @RebootRequired: True
-    AP_GROUPINFO("S_CAL", 7, AP_CyphalCAN, _servo_calibrated, 0),
+    // Index 7 was S_CAL; do not reuse.
 
     // @Param: S_RATE
     // @DisplayName: CAN tilt servo command rate
@@ -214,7 +208,6 @@ void AP_CyphalCAN::init(uint8_t driver_index)
     _active_esc_mask = _esc_mask;
     _active_servo_mask = _servo_mask;
     _active_servo_aux = _servo_aux_enabled;
-    _active_servo_calibrated = _servo_calibrated == 1;
     _active_servo_span = _servo_span;
     for (uint8_t i = 0; i < 4; i++) {
         _active_servo_zero[i] = _servo_zero[i];
@@ -338,7 +331,7 @@ void AP_CyphalCAN::send_throttle()
 
 void AP_CyphalCAN::send_servos()
 {
-    if (!_active_servo_calibrated || _active_servo_mask <= 0 || _active_servo_mask > 15 ||
+    if (_active_servo_mask <= 0 || _active_servo_mask > 15 ||
         hal.util->safety_switch_state() == AP_HAL::Util::SAFETY_DISARMED ||
         SRV_Channels::get_emergency_stop()) {
         return;
@@ -570,7 +563,7 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
     }
     if (_source_node_id != _active_source_node_id ||
         _esc_base_id != _active_esc_base_id || _esc_mask != _active_esc_mask ||
-        _servo_mask != _active_servo_mask || (_servo_calibrated == 1) != _active_servo_calibrated ||
+        _servo_mask != _active_servo_mask ||
         _servo_span != _active_servo_span || _servo_aux_enabled != _active_servo_aux) {
         snprintf(reason, reason_len, "reboot required after parameter change");
         return false;
@@ -599,7 +592,7 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
 
     const uint32_t now_ms = AP_HAL::millis();
     WITH_SEMAPHORE(_state_sem);
-    if (_active_servo_mask < 0 || _active_servo_mask > 15 || _servo_calibrated < 0 || _servo_calibrated > 1 ||
+    if (_active_servo_mask < 0 || _active_servo_mask > 15 ||
         _servo_rate_hz < 10 || _servo_rate_hz > 100 || _active_servo_aux < 0 || _active_servo_aux > 1) {
         snprintf(reason, reason_len, "invalid CAN servo parameters");
         return false;
@@ -622,10 +615,6 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
             continue;
         }
         int16_t endpoint;
-        if (!_active_servo_calibrated) {
-            snprintf(reason, reason_len, "CAN servo calibration not confirmed");
-            return false;
-        }
         if (channel == nullptr || channel->get_function() != SRV_Channel::k_motor_tilt ||
             channel->get_output_min() >= channel->get_output_max() ||
             !AP_CyphalCAN_ServoProtocol::pwm_to_position(channel->get_output_min(), _active_servo_zero[i],

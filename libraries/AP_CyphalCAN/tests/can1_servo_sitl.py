@@ -33,7 +33,7 @@ def measure_timing(samples, start, end, speedup):
     return rate, max_gap
 
 
-def check(binary, calibrated, auxiliary=True, available=True, preset=None, check_timing=False):
+def check(binary, enabled=True, auxiliary=True, available=True, preset=None, check_timing=False):
     # Aircraft pacing batches at least 5 ms of wall time. Slow the model so those
     # batches remain shorter than a 5 ms ESC period in simulation time.
     speedup = 0.25 if check_timing else 1
@@ -55,14 +55,13 @@ CAN_P2_DRIVER 2
 CAN_D2_PROTOCOL 15
 CAN_P2_BITRATE 500000
 CAN_D2_CY_ESC_BM 255
-CAN_D2_CY_S_BM 15
 LOG_DISARMED 1
 LOG_BACKEND_TYPE 1
 BRD_SAFETY_DEFLT 0
 ''' + 'CAN_D1_PROTOCOL2 %u\nCAN_D2_CY_S_AUX %u\n' % (15 if available else 0, auxiliary)
         if preset is not None:
             parameters += preset.read_text()
-        defaults.write_text(parameters + '\nCAN_D2_CY_S_CAL %u\n' % calibrated)
+        defaults.write_text(parameters + ('\nCAN_D2_CY_S_BM %u\n' % (15 if enabled else 0) if preset is None else ''))
         sockets = []
         process = None
         try:
@@ -125,21 +124,21 @@ BRD_SAFETY_DEFLT 0
                         sockets[1 - bus].sendto(can_packet(0x380 + node, b'\x0A\x02\x00\x00'),
                                                 ('239.65.82.%u' % (1 - bus), 57982))
                     if capture_start is None and esc_groups[1] == {6152, 6153}:
-                        if not calibrated or not available or positions[servo_bus] == {1, 2, 3, 4}:
+                        if not enabled or not available or positions[servo_bus] == {1, 2, 3, 4}:
                             capture_start = time.monotonic()
                             deadline = capture_start + 12
-                            print('Timing capture started: S_CAL=%u' % calibrated, flush=True)
+                            print('Timing capture started: servos enabled=%u' % enabled, flush=True)
                 assert capture_start is not None, 'Command streams did not start before timeout'
-                expected_reads = {(node, kind) for node in range(1, 5) for kind in (2, 5)} if available else set()
+                expected_reads = {(node, kind) for node in range(1, 5) for kind in (2, 5)} if enabled and available else set()
                 assert reads[servo_bus] == expected_reads, ('Missing servo polls', reads)
                 assert not reads[1 - servo_bus], ('Servo polls on wrong bus', reads)
-                assert positions[servo_bus] == (set(range(1, 5)) if calibrated and available else set()), positions
+                assert positions[servo_bus] == (set(range(1, 5)) if enabled and available else set()), positions
                 assert not positions[1 - servo_bus], positions
                 assert esc_groups == [set(), {6152, 6153}], esc_groups
                 assert dronecan_seen, 'DroneCAN traffic missing from CAN1'
                 if check_timing:
                     expected = {('ESC', subject): 200 for subject in (6152, 6153)}
-                    if calibrated and available:
+                    if enabled and available:
                         expected.update({('servo', node): 50 for node in range(1, 5)})
                     for key, rate in expected.items():
                         observed_rate, max_gap = measure_timing(
@@ -157,18 +156,18 @@ BRD_SAFETY_DEFLT 0
                         if message is None:
                             break
                         assert message.Flags & 8 == 0, message
-                        if available:
+                        if enabled and available:
                             assert message.TxFail == 0, message
                             if message.Flags & 6 == 6:
                                 states[message.Node] = message
                         else:
                             assert message.Flags & 6 == 0, message
-                assert set(states) == ({1, 2, 3, 4} if available else set()), 'Missing CSRV feedback logs'
+                assert set(states) == ({1, 2, 3, 4} if enabled and available else set()), 'Missing CSRV feedback logs'
                 for node, state in states.items():
                     assert state.Pos == node * 100 and state.Flags & 6 == 6, state
                     assert state.Flags & 8 == 0 and state.TxFail == 0, state
-                print('PASS: S_AUX=%u S_CAL=%u available=%u, servo bus CAN%u, CAN2 ESCs and CAN1 DroneCAN' %
-                      (auxiliary, calibrated, available, servo_bus + 1))
+                print('PASS: S_AUX=%u enabled=%u available=%u, servo bus CAN%u, CAN2 ESCs and CAN1 DroneCAN' %
+                      (auxiliary, enabled, available, servo_bus + 1))
         finally:
             if process is not None and process.poll() is None:
                 process.terminate()
@@ -181,15 +180,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path,
                         default=Path(__file__).resolve().parents[3] / 'build/sitl/bin/arduplane')
-    parser.add_argument('--preset', type=Path, help='Check the CAN2 migration preset in read-only and calibrated modes')
+    parser.add_argument('--preset', type=Path, help='Check the CAN2 migration preset with position output enabled')
     parser.add_argument('--check-timing', action='store_true',
                         help='Check 200 Hz ESC and 50 Hz servo traffic in simulation time at speedup 0.25')
     args = parser.parse_args()
     if args.preset is not None:
-        for calibrated in (False, True):
-            check(args.binary.resolve(), calibrated, auxiliary=False, available=True, preset=args.preset,
-                  check_timing=args.check_timing)
+        check(args.binary.resolve(), auxiliary=False, available=True, preset=args.preset,
+              check_timing=args.check_timing)
     else:
-        for auxiliary, calibrated in ((True, False), (True, True), (False, True)):
-            check(args.binary.resolve(), calibrated, auxiliary, check_timing=args.check_timing)
+        for auxiliary, enabled in ((True, False), (True, True), (False, True)):
+            check(args.binary.resolve(), enabled, auxiliary, check_timing=args.check_timing)
         check(args.binary.resolve(), True, available=False, check_timing=args.check_timing)
