@@ -5,14 +5,12 @@
 
 namespace {
 constexpr uint32_t DEMO_PERIOD_MS = 16000;
+constexpr uint32_t DEMO_ALIGN_MS = DEMO_PERIOD_MS / 2;
 constexpr uint32_t ALL_MOTORS_MASK = 0xFFU;
 constexpr float DEMO_MOTOR_THROTTLE = 0.05f;
 constexpr int16_t DEMO_SURFACE_CENTER_US = 1500;
 constexpr int16_t DEMO_AILERON_TRAVEL_US = 200;
 constexpr int16_t DEMO_VTAIL_TRAVEL_US = 100;
-constexpr uint16_t TILT_VERTICAL_US[] = {2050, 2050, 980, 1050};
-constexpr uint16_t VERTICAL_TOLERANCE_US = 25;
-constexpr uint16_t MIN_TILT_TRAVEL_US = 100;
 
 SRV_Channel::Function demo_servo_function(uint8_t index)
 {
@@ -21,33 +19,6 @@ SRV_Channel::Function demo_servo_function(uint8_t index)
            index < 10 ? SRV_Channel::k_vtail_left : SRV_Channel::k_vtail_right;
 }
 
-bool get_tilt_endpoints(const SRV_Channel &channel, uint8_t index,
-                        uint16_t &vertical_pwm, uint16_t &other_pwm)
-{
-    const uint16_t min_pwm = channel.get_output_min();
-    const uint16_t max_pwm = channel.get_output_max();
-    if (index >= ARRAY_SIZE(TILT_VERTICAL_US) || max_pwm < min_pwm + MIN_TILT_TRAVEL_US) {
-        return false;
-    }
-
-    if (index < 2) {
-        if (abs(int16_t(max_pwm) - int16_t(TILT_VERTICAL_US[index])) > VERTICAL_TOLERANCE_US) {
-            return false;
-        }
-        // The left servos move away from vertical toward smaller pulse widths.
-        vertical_pwm = max_pwm;
-        other_pwm = min_pwm;
-        return vertical_pwm >= other_pwm + MIN_TILT_TRAVEL_US;
-    }
-
-    if (abs(int16_t(min_pwm) - int16_t(TILT_VERTICAL_US[index])) > VERTICAL_TOLERANCE_US) {
-        return false;
-    }
-    // The right servos move away from vertical toward larger pulse widths.
-    vertical_pwm = min_pwm;
-    other_pwm = max_pwm;
-    return other_pwm >= vertical_pwm + MIN_TILT_TRAVEL_US;
-}
 }
 
 const AP_Param::GroupInfo ModeBenchDemo::var_info[] = {
@@ -60,7 +31,7 @@ const AP_Param::GroupInfo ModeBenchDemo::var_info[] = {
 
     // @Param: FULL
     // @DisplayName: Legacy bench tilt travel setting
-    // @Description: Retained for parameter storage compatibility. This parameter has no effect. Bench Demo always uses the full configured MIN/MAX tilt travel, checked and captured when entering the mode.
+    // @Description: Retained for parameter storage compatibility. This parameter has no effect. Bench Demo always uses the full configured MIN/MAX tilt travel captured when entering the mode.
     // @Values: 0:Unused,1:Unused
     // @User: Advanced
     AP_GROUPINFO("FULL", 2, ModeBenchDemo, full_sweep, 0),
@@ -133,15 +104,9 @@ bool ModeBenchDemo::ready(char *reason, size_t reason_len, uint16_t *esc_mask_ou
             return false;
         }
         if (i < 4) {
-            uint16_t checked_vertical_pwm;
-            uint16_t checked_other_pwm;
-            if (!get_tilt_endpoints(*channel, i, checked_vertical_pwm, checked_other_pwm)) {
-                hal.util->snprintf(reason, reason_len, "PWM%u tilt endpoints not checked", i + 1);
-                return false;
-            }
             if (vertical_pwm != nullptr && other_pwm != nullptr) {
-                vertical_pwm[i] = checked_vertical_pwm;
-                other_pwm[i] = checked_other_pwm;
+                vertical_pwm[i] = i < 2 ? channel->get_output_min() : channel->get_output_max();
+                other_pwm[i] = i < 2 ? channel->get_output_max() : channel->get_output_min();
             }
         } else {
             const int16_t travel_us = i < 8 ? DEMO_AILERON_TRAVEL_US : DEMO_VTAIL_TRAVEL_US;
@@ -171,14 +136,25 @@ bool ModeBenchDemo::_enter()
 
     active_servo_mask = 0;
     for (uint8_t i = 0; i < 12; i++) {
-        if (SRV_Channels::srv_channel(i)->get_function() == demo_servo_function(i)) {
+        const SRV_Channel *const channel = SRV_Channels::srv_channel(i);
+        if (channel->get_function() == demo_servo_function(i)) {
+            if (i < 4) {
+                tilt_entry_pwm[i] = channel->get_output_pwm();
+                if (tilt_entry_pwm[i] == 0 || tilt_entry_pwm[i] < channel->get_output_min() ||
+                    tilt_entry_pwm[i] > channel->get_output_max()) {
+                    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Bench Demo denied: PWM%u current output invalid", i + 1);
+                    return false;
+                }
+            }
             active_servo_mask |= 1U << i;
         }
     }
     entered_ms = AP_HAL::millis();
+    last_output_ms = entered_ms;
     was_armed = false;
     stopped = false;
     GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Bench Demo: propellers must be removed");
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Bench Demo: 8s tilt alignment, then sweep");
     return true;
 }
 
@@ -224,9 +200,9 @@ bool ModeBenchDemo::servo_enabled(uint8_t index)
     return (active_servo_mask & (1U << index)) != 0;
 }
 
-void ModeBenchDemo::output_tilts(float position)
+void ModeBenchDemo::output_tilts(float position, bool aligning)
 {
-    // Bench positions use the measured pulse widths, independent of SERVOx_REVERSED.
+    // Bench positions use the configured pulse widths, independent of SERVOx_REVERSED.
     position = constrain_float(position, 0.0f, 1.0f);
     for (uint8_t i = 0; i < 4; i++) {
         SRV_Channel *const channel = SRV_Channels::srv_channel(i);
@@ -234,8 +210,9 @@ void ModeBenchDemo::output_tilts(float position)
             channel->set_output_pwm(0, true);
             continue;
         }
-        const float pwm = float(tilt_vertical_pwm[i]) +
-                          float(int16_t(tilt_other_pwm[i]) - int16_t(tilt_vertical_pwm[i])) * position;
+        const uint16_t from_pwm = aligning ? tilt_entry_pwm[i] : tilt_vertical_pwm[i];
+        const uint16_t to_pwm = aligning ? tilt_vertical_pwm[i] : tilt_other_pwm[i];
+        const float pwm = float(from_pwm) + float(int16_t(to_pwm) - int16_t(from_pwm)) * position;
         channel->set_output_pwm(uint16_t(pwm));
     }
 }
@@ -275,6 +252,11 @@ void ModeBenchDemo::output_surfaces(float position)
 void ModeBenchDemo::output()
 {
     const uint32_t now = AP_HAL::millis();
+    if (hal.util->safety_switch_state() == AP_HAL::Util::SAFETY_DISARMED) {
+        // Keep the command at the last phase until actuator output is allowed.
+        entered_ms += now - last_output_ms;
+    }
+    last_output_ms = now;
     const bool armed = plane.arming.is_armed_and_safety_off();
     if (armed && !was_armed) {
         was_armed = true;
@@ -292,20 +274,24 @@ void ModeBenchDemo::output()
 
     float tilt = 0.0f;
     float surface_position = 0.0f;
-    if (!stopped) {
-        const float cycle = float((now - entered_ms) % DEMO_PERIOD_MS) / float(DEMO_PERIOD_MS);
+    const uint32_t elapsed_ms = now - entered_ms;
+    const bool aligning = !stopped && elapsed_ms < DEMO_ALIGN_MS;
+    if (aligning) {
+        tilt = float(elapsed_ms) / DEMO_ALIGN_MS;
+    } else if (!stopped) {
+        const float cycle = float((elapsed_ms - DEMO_ALIGN_MS) % DEMO_PERIOD_MS) / float(DEMO_PERIOD_MS);
         const float phase = 2.0f * cycle;
         tilt = phase <= 1.0f ? phase : 2.0f - phase;
         surface_position = sinf(2.0f * M_PI * cycle);
     }
 
-    output_tilts(tilt);
+    output_tilts(tilt, aligning);
     output_surfaces(surface_position);
     const uint32_t inactive_mask = ALL_MOTORS_MASK & ~uint32_t(active_esc_mask);
     if (inactive_mask != 0) {
         quadplane.motors->output_motor_mask(0.0f, inactive_mask, 0.0f);
     }
-    quadplane.motors->output_motor_mask(armed && !stopped ? DEMO_MOTOR_THROTTLE : 0.0f,
+    quadplane.motors->output_motor_mask(armed && !stopped && !aligning ? DEMO_MOTOR_THROTTLE : 0.0f,
                                         active_esc_mask, 0.0f);
 }
 

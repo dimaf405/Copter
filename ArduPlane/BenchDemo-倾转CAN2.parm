@@ -2,7 +2,8 @@
 # Back up parameters and disconnect actuator power before loading.
 # Write, reboot, refresh the parameter list, then reload and reboot if parameters were unavailable.
 # Servo nodes 1-4 must use 500 kbit/s before connecting CAN2.
-# First use is read-only. Confirm centers, directions and full travel before S_CAL=1.
+# S_BM=15 enables position commands, including while disarmed when safety permits.
+# Complete mechanical calibration before connecting actuator power.
 CAN_P1_DRIVER 1
 CAN_P1_BITRATE 1000000
 CAN_D1_PROTOCOL 1
@@ -15,7 +16,6 @@ CAN_D2_CY_ESC_BM 255
 CAN_D2_CY_ESC_RT 200
 CAN_D2_CY_S_AUX 0
 CAN_D2_CY_S_BM 15
-CAN_D2_CY_S_CAL 0
 CAN_D2_CY_S_RATE 50
 SERVO1_FUNCTION 41
 SERVO2_FUNCTION 41
