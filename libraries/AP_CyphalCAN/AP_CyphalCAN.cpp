@@ -168,6 +168,70 @@ const AP_Param::GroupInfo AP_CyphalCAN::var_info[] = {
     // @RebootRequired: True
     AP_GROUPINFO("S_AUX", 14, AP_CyphalCAN, _servo_aux_enabled, 0),
 
+    // @Param: MAP1
+    // @DisplayName: CAN throttle slot 1 motor source
+    // @Description: Logical motor number (1 to 8) whose throttle value fills CAN throttle slot 1, which is the ESC whose node ID equals ESC_ID. Zero keeps the default order so slot 1 sources motor 1. The throttle frame itself is still broadcast; the slot value is what changes.
+    // @Range: 0 8
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("MAP1", 15, AP_CyphalCAN, _motor_map[0], 0),
+
+    // @Param: MAP2
+    // @DisplayName: CAN throttle slot 2 motor source
+    // @Description: Logical motor number (1 to 8) whose throttle value fills CAN throttle slot 2, which is the ESC whose node ID equals ESC_ID plus 1. Zero keeps the default order so slot 2 sources motor 2.
+    // @Range: 0 8
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("MAP2", 16, AP_CyphalCAN, _motor_map[1], 0),
+
+    // @Param: MAP3
+    // @DisplayName: CAN throttle slot 3 motor source
+    // @Description: Logical motor number (1 to 8) whose throttle value fills CAN throttle slot 3, which is the ESC whose node ID equals ESC_ID plus 2. Zero keeps the default order so slot 3 sources motor 3.
+    // @Range: 0 8
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("MAP3", 17, AP_CyphalCAN, _motor_map[2], 0),
+
+    // @Param: MAP4
+    // @DisplayName: CAN throttle slot 4 motor source
+    // @Description: Logical motor number (1 to 8) whose throttle value fills CAN throttle slot 4, which is the ESC whose node ID equals ESC_ID plus 3. Zero keeps the default order so slot 4 sources motor 4.
+    // @Range: 0 8
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("MAP4", 18, AP_CyphalCAN, _motor_map[3], 0),
+
+    // @Param: MAP5
+    // @DisplayName: CAN throttle slot 5 motor source
+    // @Description: Logical motor number (1 to 8) whose throttle value fills CAN throttle slot 5, which is the ESC whose node ID equals ESC_ID plus 4. Zero keeps the default order so slot 5 sources motor 5.
+    // @Range: 0 8
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("MAP5", 19, AP_CyphalCAN, _motor_map[4], 0),
+
+    // @Param: MAP6
+    // @DisplayName: CAN throttle slot 6 motor source
+    // @Description: Logical motor number (1 to 8) whose throttle value fills CAN throttle slot 6, which is the ESC whose node ID equals ESC_ID plus 5. Zero keeps the default order so slot 6 sources motor 6.
+    // @Range: 0 8
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("MAP6", 20, AP_CyphalCAN, _motor_map[5], 0),
+
+    // @Param: MAP7
+    // @DisplayName: CAN throttle slot 7 motor source
+    // @Description: Logical motor number (1 to 8) whose throttle value fills CAN throttle slot 7, which is the ESC whose node ID equals ESC_ID plus 6. Zero keeps the default order so slot 7 sources motor 7.
+    // @Range: 0 8
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("MAP7", 21, AP_CyphalCAN, _motor_map[6], 0),
+
+    // @Param: MAP8
+    // @DisplayName: CAN throttle slot 8 motor source
+    // @Description: Logical motor number (1 to 8) whose throttle value fills CAN throttle slot 8, which is the ESC whose node ID equals ESC_ID plus 7. Zero keeps the default order so slot 8 sources motor 8.
+    // @Range: 0 8
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("MAP8", 22, AP_CyphalCAN, _motor_map[7], 0),
+
     AP_GROUPEND
 };
 
@@ -212,6 +276,9 @@ void AP_CyphalCAN::init(uint8_t driver_index)
     for (uint8_t i = 0; i < 4; i++) {
         _active_servo_zero[i] = _servo_zero[i];
     }
+    for (uint8_t i = 0; i < NUM_ESCS; i++) {
+        _active_motor_map[i] = _motor_map[i];
+    }
     if (_active_servo_aux == 1 && _active_servo_mask > 0) {
         _servo_aux = NEW_NOTHROW ServoAux(*this);
         if (_servo_aux != nullptr) {
@@ -224,14 +291,22 @@ void AP_CyphalCAN::init(uint8_t driver_index)
                                                  AP_HAL::Scheduler::PRIORITY_MAIN, 1);
 }
 
+uint8_t AP_CyphalCAN::motor_index_for_slot(uint8_t slot) const
+{
+    if (slot >= NUM_ESCS) {
+        return 0;
+    }
+    const int8_t source = _active_motor_map[slot];
+    if (source >= 1 && source <= NUM_ESCS) {
+        return uint8_t(source - 1);
+    }
+    return slot;
+}
+
 void AP_CyphalCAN::SRV_push()
 {
-    uint16_t throttle[NUM_ESCS] {};
-    const uint16_t esc_mask = _active_esc_mask;
+    uint16_t motor_throttle[NUM_ESCS] {};
     for (uint8_t i = 0; i < NUM_ESCS; i++) {
-        if ((esc_mask & (1U << i)) == 0) {
-            continue;
-        }
         const SRV_Channel::Function motor_function = SRV_Channels::get_motor_function(i);
         uint16_t pwm;
         if (!SRV_Channels::get_output_pwm(motor_function, pwm)) {
@@ -239,8 +314,17 @@ void AP_CyphalCAN::SRV_push()
         }
         const float scaled = hal.rcout->scale_esc_to_unity(pwm);
         if (std::isfinite(scaled)) {
-            throttle[i] = uint16_t(lroundf(constrain_float((scaled + 1.0f) * 1024.0f, 0.0f, 2048.0f)));
+            motor_throttle[i] = uint16_t(lroundf(constrain_float((scaled + 1.0f) * 1024.0f, 0.0f, 2048.0f)));
         }
+    }
+
+    uint16_t throttle[NUM_ESCS] {};
+    const uint16_t esc_mask = _active_esc_mask;
+    for (uint8_t slot = 0; slot < NUM_ESCS; slot++) {
+        if ((esc_mask & (1U << slot)) == 0) {
+            continue;
+        }
+        throttle[slot] = motor_throttle[motor_index_for_slot(slot)];
     }
 
     int16_t servo_target[4] {};
@@ -475,11 +559,12 @@ void AP_CyphalCAN::handle_frame(const AP_HAL::CANFrame &frame)
             _escs[idx].status_ms = AP_HAL::millis();
         }
 #if HAL_WITH_ESC_TELEM
+        const uint8_t motor = motor_index_for_slot(uint8_t(idx));
         TelemetryData data {};
         data.current = status.bus_current_dA * 0.1f;
-        update_telem_data(idx, data, CURRENT);
+        update_telem_data(motor, data, CURRENT);
         if (_pole_pairs > 0) {
-            update_rpm(idx, status.electrical_frequency_dHz * 6.0f / _pole_pairs);
+            update_rpm(motor, status.electrical_frequency_dHz * 6.0f / _pole_pairs);
         }
 #endif
     } else if (AP_CyphalCAN_Protocol::decode_feedback_6161(frame, feedback)) {
@@ -493,11 +578,12 @@ void AP_CyphalCAN::handle_frame(const AP_HAL::CANFrame &frame)
             _escs[idx].feedback_ms = AP_HAL::millis();
         }
 #if HAL_WITH_ESC_TELEM
+        const uint8_t motor = motor_index_for_slot(uint8_t(idx));
         TelemetryData data {};
         data.voltage = feedback.bus_voltage_dV * 0.1f;
         data.temperature_cdeg = feedback.mos_temperature_c * 100;
         data.motor_temp_cdeg = feedback.motor_temperature_c * 100;
-        update_telem_data(idx, data, VOLTAGE | TEMPERATURE | MOTOR_TEMPERATURE);
+        update_telem_data(motor, data, VOLTAGE | TEMPERATURE | MOTOR_TEMPERATURE);
 #endif
     } else if (AP_CyphalCAN_Protocol::decode_heartbeat_7509(frame, heartbeat)) {
         const int16_t idx = heartbeat.source_node_id - _active_esc_base_id;
@@ -568,6 +654,12 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
         snprintf(reason, reason_len, "reboot required after parameter change");
         return false;
     }
+    for (uint8_t i = 0; i < NUM_ESCS; i++) {
+        if (_motor_map[i] != _active_motor_map[i]) {
+            snprintf(reason, reason_len, "reboot required after parameter change");
+            return false;
+        }
+    }
     if (_active_source_node_id < 0 ||
         (_active_source_node_id > 15 && _active_source_node_id != 126 && _active_source_node_id != 127)) {
         snprintf(reason, reason_len, "invalid controller node ID");
@@ -580,6 +672,39 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
     if ((_active_esc_mask & 0xFF) == 0 || (_active_esc_mask & ~0xFF) != 0) {
         snprintf(reason, reason_len, "invalid ESC channel mask");
         return false;
+    }
+    for (uint8_t i = 0; i < NUM_ESCS; i++) {
+        if ((_active_esc_mask & (1U << i)) != 0 &&
+            (_active_motor_map[i] < 0 || _active_motor_map[i] > NUM_ESCS)) {
+            snprintf(reason, reason_len, "invalid ESC motor map");
+            return false;
+        }
+    }
+    {
+        // Active ESC slots must map to distinct logical motors covering the active set,
+        // so one motor value is never sent twice and no active motor is left undriven.
+        uint8_t source_seen = 0;
+        const uint8_t active_set = uint8_t(_active_esc_mask & 0xFF);
+        for (uint8_t i = 0; i < NUM_ESCS; i++) {
+            if ((active_set & (1U << i)) == 0) {
+                continue;
+            }
+            const uint8_t motor = motor_index_for_slot(i);
+            if ((active_set & (1U << motor)) == 0) {
+                snprintf(reason, reason_len, "ESC motor source outside active channels");
+                return false;
+            }
+            const uint8_t bit = uint8_t(1U << motor);
+            if ((source_seen & bit) != 0) {
+                snprintf(reason, reason_len, "duplicate ESC motor source");
+                return false;
+            }
+            source_seen |= bit;
+        }
+        if (source_seen != active_set) {
+            snprintf(reason, reason_len, "ESC motor map incomplete");
+            return false;
+        }
     }
     if (_esc_rate_hz < 50 || _esc_rate_hz > 400) {
         snprintf(reason, reason_len, "invalid ESC command rate");
@@ -645,8 +770,9 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
             continue;
         }
         const ESCState &esc = _escs[i];
-        if (!SRV_Channels::function_assigned(SRV_Channels::get_motor_function(i))) {
-            snprintf(reason, reason_len, "motor %u function missing", i + 1);
+        const uint8_t motor = motor_index_for_slot(i);
+        if (!SRV_Channels::function_assigned(SRV_Channels::get_motor_function(motor))) {
+            snprintf(reason, reason_len, "motor %u function missing", motor + 1);
             return false;
         }
         if (esc.status_ms == 0 || (now_ms - esc.status_ms) > STATUS_TIMEOUT_MS ||
@@ -656,8 +782,10 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
             return false;
         }
         constexpr uint16_t FAULT_MASK = 0xDFF7;
+        // Heartbeat mode 0 is operational and 1 is the idle/stopped state reported while
+        // disarmed; treat both as ready. Only modes 2 and 3 are considered not ready.
         if ((esc.status & FAULT_MASK) != 0 || (esc.status & (1U << 3)) == 0 ||
-            esc.output_throttle != 0 || esc.health != 0 || esc.mode != 0) {
+            esc.output_throttle != 0 || esc.health != 0 || esc.mode > 1) {
             snprintf(reason, reason_len, "ESC %u not ready", i + 1);
             return false;
         }

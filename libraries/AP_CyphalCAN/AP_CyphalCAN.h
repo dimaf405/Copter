@@ -51,6 +51,7 @@ private:
     };
 
     void loop();
+    uint8_t motor_index_for_slot(uint8_t slot) const;
     void send_throttle();
     void send_servos();
     void poll_servos();
@@ -74,6 +75,7 @@ private:
     int16_t _active_source_node_id = 0;
     int16_t _active_esc_base_id = 0;
     int16_t _active_esc_mask = 0;
+    int8_t _active_motor_map[NUM_ESCS] {};
     int8_t _active_servo_mask = 0;
     int16_t _active_servo_zero[4] {};
     int16_t _active_servo_span = 1000;
@@ -92,6 +94,7 @@ private:
     AP_Int16 _esc_rate_hz;
     AP_Int16 _pole_pairs;
     AP_Int16 _esc_mask;
+    AP_Int8 _motor_map[NUM_ESCS] {};
     AP_Int8 _servo_mask;
     AP_Int16 _servo_rate_hz;
     AP_Int16 _servo_zero[4];
