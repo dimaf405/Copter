@@ -560,6 +560,11 @@
                 "default_params_filename": "default_params/gazebo-zephyr.parm",
                 "external": true
             },
+            "gazebo-quadplane-4plus4": {
+                "waf_target": "bin/arduplane",
+                "default_params_filename": "default_params/gazebo-quadplane-4plus4.parm",
+                "external": true
+            },
             "last_letter": {
                 "waf_target": "bin/arduplane",
                 "default_params_filename": "models/plane.parm",
