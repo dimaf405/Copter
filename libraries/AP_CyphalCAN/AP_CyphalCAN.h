@@ -42,7 +42,6 @@ private:
         uint32_t heartbeat_ms;
         uint16_t status;
         uint16_t output_throttle;
-        uint16_t bus_voltage_dV;
         uint8_t health;
         uint8_t mode;
     };
@@ -60,7 +59,6 @@ private:
     };
 
     void loop();
-    void report_bus_voltage();
     uint8_t motor_index_for_slot(uint8_t slot) const;
     void send_throttle();
     void send_servos();
@@ -111,8 +109,6 @@ private:
     AP_Int16 _servo_zero[4];
     AP_Int16 _servo_span;
     AP_Int8 _servo_aux_enabled;
-    AP_Float _esc_vmin;
-    AP_Float _esc_vmax;
 };
 
 #endif // AP_CYPHALCAN_ENABLED
