@@ -598,7 +598,9 @@ void AP_CyphalCAN::handle_frame(const AP_HAL::CANFrame &frame)
         {
             WITH_SEMAPHORE(_state_sem);
             _escs[idx].output_throttle = feedback.output_throttle;
-            _escs[idx].bus_voltage_dV = feedback.bus_voltage_dV;
+            // bus_voltage_dV is deci-volts; ignore a negative (invalid) reading
+            // so it cannot wrap into a huge value in the unsigned field.
+            _escs[idx].bus_voltage_dV = feedback.bus_voltage_dV > 0 ? uint16_t(feedback.bus_voltage_dV) : 0;
             _escs[idx].feedback_ms = AP_HAL::millis();
         }
 #if HAL_WITH_ESC_TELEM
