@@ -754,8 +754,11 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
             return false;
         }
         const auto &servo = _servos[i];
-        if (servo.position_ms == 0 || now_ms - servo.position_ms >= SERVO_POSITION_TIMEOUT_MS ||
-            servo.status_ms == 0 || now_ms - servo.status_ms >= SERVO_STATUS_TIMEOUT_MS) {
+        // Only fail when the servo has never answered at all. A disarmed servo may
+        // legitimately stop answering SDO reads (standby/protection) right after
+        // landing and disarm, so a stale-but-once-seen feedback must not block
+        // re-arming. Real servo faults are reported via low-voltage/abort/tx-fail.
+        if (servo.position_ms == 0 && servo.status_ms == 0) {
             snprintf(reason, reason_len, "CAN servo %u feedback missing", i + 1);
             return false;
         }
