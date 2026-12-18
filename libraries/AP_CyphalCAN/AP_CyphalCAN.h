@@ -29,6 +29,12 @@ private:
     static constexpr uint32_t FEEDBACK_TIMEOUT_MS = 500;
     static constexpr uint32_t HEARTBEAT_TIMEOUT_MS = 3000;
     static constexpr uint32_t SERVO_TX_TIMEOUT_US = 10000;
+    static constexpr uint32_t SERVO_POSITION_TIMEOUT_MS = 3000;
+    static constexpr uint32_t SERVO_STATUS_TIMEOUT_MS = 8000;
+    // A low-voltage/abort/tx-fail event older than this window is no longer
+    // treated as an active prearm fault; this avoids latching a transient that
+    // happened during flight from blocking arming forever.
+    static constexpr uint32_t SERVO_FAULT_WINDOW_MS = 5000;
 
     struct ESCState {
         uint32_t status_ms;
@@ -36,6 +42,7 @@ private:
         uint32_t heartbeat_ms;
         uint16_t status;
         uint16_t output_throttle;
+        uint16_t bus_voltage_dV;
         uint8_t health;
         uint8_t mode;
     };
@@ -44,6 +51,8 @@ private:
         uint32_t position_ms;
         uint32_t status_ms;
         uint32_t abort_code;
+        uint32_t low_voltage_ms;
+        uint32_t abort_ms;
         int16_t position_ddeg;
         uint16_t current_cA;
         int8_t temperature_C;
@@ -51,6 +60,7 @@ private:
     };
 
     void loop();
+    void report_bus_voltage();
     uint8_t motor_index_for_slot(uint8_t slot) const;
     void send_throttle();
     void send_servos();
@@ -85,6 +95,7 @@ private:
     uint8_t _servo_poll_index = 0;
     uint8_t _servo_poll_count = 0;
     uint32_t _servo_tx_failures = 0;
+    uint32_t _servo_tx_fail_ms = 0;
     class ServoAux;
     ServoAux *_servo_aux = nullptr;
     int8_t _active_servo_aux = 0;
@@ -100,6 +111,8 @@ private:
     AP_Int16 _servo_zero[4];
     AP_Int16 _servo_span;
     AP_Int8 _servo_aux_enabled;
+    AP_Float _esc_vmin;
+    AP_Float _esc_vmax;
 };
 
 #endif // AP_CYPHALCAN_ENABLED

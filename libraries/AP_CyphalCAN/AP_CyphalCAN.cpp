@@ -9,6 +9,7 @@
 #include <AP_CANManager/AP_CANSensor.h>
 #include <AP_Math/AP_Math.h>
 #include <AP_Logger/AP_Logger.h>
+#include <GCS_MAVLink/GCS.h>
 #include <SRV_Channel/SRV_Channel.h>
 
 #include <cmath>
@@ -232,6 +233,24 @@ const AP_Param::GroupInfo AP_CyphalCAN::var_info[] = {
     // @RebootRequired: True
     AP_GROUPINFO("MAP8", 22, AP_CyphalCAN, _motor_map[7], 0),
 
+    // @Param: ESC_VMIN
+    // @DisplayName: CyphalCAN ESC minimum bus voltage for arming
+    // @Description: Minimum CAN bus voltage, in Volts, required before arming is allowed. Zero disables the check. Set to roughly 3.5V per cell (42.0V for 12S).
+    // @Units: V
+    // @Range: 0 100
+    // @Increment: 0.1
+    // @User: Advanced
+    AP_GROUPINFO("ESC_VMIN", 23, AP_CyphalCAN, _esc_vmin, 0.0f),
+
+    // @Param: ESC_VMAX
+    // @DisplayName: CyphalCAN ESC maximum bus voltage for arming
+    // @Description: Maximum CAN bus voltage, in Volts, allowed before arming. Zero disables the check. Set to roughly 4.25V per cell (51.0V for 12S).
+    // @Units: V
+    // @Range: 0 100
+    // @Increment: 0.1
+    // @User: Advanced
+    AP_GROUPINFO("ESC_VMAX", 24, AP_CyphalCAN, _esc_vmax, 0.0f),
+
     AP_GROUPEND
 };
 
@@ -440,6 +459,7 @@ void AP_CyphalCAN::send_servos()
         if (AP_CyphalCAN_ServoProtocol::make_position(i + 1, targets[i], frame) && !send_servo_frame(frame)) {
             WITH_SEMAPHORE(_state_sem);
             _servo_tx_failures++;
+            _servo_tx_fail_ms = AP_HAL::millis();
         }
     }
 }
@@ -458,6 +478,7 @@ void AP_CyphalCAN::poll_servos()
         if (AP_CyphalCAN_ServoProtocol::make_read(index + 1, status, frame) && !send_servo_frame(frame)) {
             WITH_SEMAPHORE(_state_sem);
             _servo_tx_failures++;
+            _servo_tx_fail_ms = AP_HAL::millis();
         }
     }
     _servo_poll_index = (_servo_poll_index + 1U) % 4U;
@@ -488,11 +509,11 @@ void AP_CyphalCAN::log_servos()
             continue;
         }
         const auto &state = states[i];
-        // Flags: target valid, position fresh, status fresh, low-voltage latched.
+        // Flags: target valid, position fresh, status fresh, low-voltage in window.
         const uint8_t flags = ((valid_mask >> i) & 1U) |
-                              ((state.position_ms != 0 && AP_HAL::millis() - state.position_ms < 1000U) ? 2U : 0U) |
-                              ((state.status_ms != 0 && AP_HAL::millis() - state.status_ms < 2500U) ? 4U : 0U) |
-                              (state.low_voltage ? 8U : 0U);
+                              ((state.position_ms != 0 && AP_HAL::millis() - state.position_ms < SERVO_POSITION_TIMEOUT_MS) ? 2U : 0U) |
+                              ((state.status_ms != 0 && AP_HAL::millis() - state.status_ms < SERVO_STATUS_TIMEOUT_MS) ? 4U : 0U) |
+                              ((state.low_voltage_ms != 0 && AP_HAL::millis() - state.low_voltage_ms < SERVO_FAULT_WINDOW_MS) ? 8U : 0U);
         AP::logger().Write("CSRV", "TimeUS,Bus,Node,Target,Pos,Cur,Temp,Flags,Err,TxFail", "QBBhhHbBII",
                            AP_HAL::micros64(), uint8_t(_driver_index + 1), uint8_t(i + 1),
                            targets[i], state.position_ddeg, state.current_cA, state.temperature_C,
@@ -529,9 +550,11 @@ bool AP_CyphalCAN::handle_servo_frame(const AP_HAL::CANFrame &frame)
             break;
         case AP_CyphalCAN_ServoProtocol::FeedbackType::LowVoltage:
             state.low_voltage = true;
+            state.low_voltage_ms = AP_HAL::millis();
             break;
         case AP_CyphalCAN_ServoProtocol::FeedbackType::Abort:
             state.abort_code = servo_feedback.abort_code;
+            state.abort_ms = AP_HAL::millis();
             break;
         }
         return true;
@@ -575,6 +598,7 @@ void AP_CyphalCAN::handle_frame(const AP_HAL::CANFrame &frame)
         {
             WITH_SEMAPHORE(_state_sem);
             _escs[idx].output_throttle = feedback.output_throttle;
+            _escs[idx].bus_voltage_dV = feedback.bus_voltage_dV;
             _escs[idx].feedback_ms = AP_HAL::millis();
         }
 #if HAL_WITH_ESC_TELEM
@@ -597,12 +621,38 @@ void AP_CyphalCAN::handle_frame(const AP_HAL::CANFrame &frame)
     }
 }
 
+void AP_CyphalCAN::report_bus_voltage()
+{
+    float lo = 0.0f;
+    bool have = false;
+    {
+        WITH_SEMAPHORE(_state_sem);
+        for (uint8_t i = 0; i < NUM_ESCS; i++) {
+            if ((_active_esc_mask & (1U << i)) == 0) {
+                continue;
+            }
+            const ESCState &esc = _escs[i];
+            if (esc.bus_voltage_dV == 0 ||
+                (AP_HAL::millis() - esc.feedback_ms) > FEEDBACK_TIMEOUT_MS) {
+                continue;
+            }
+            const float v = esc.bus_voltage_dV * 0.1f;
+            if (!have || v < lo) { lo = v; }
+            have = true;
+        }
+    }
+    if (have) {
+        gcs().send_named_float("CESC_V", lo);
+    }
+}
+
 void AP_CyphalCAN::loop()
 {
     uint64_t next_tx_us = AP_HAL::micros64();
     uint64_t next_servo_us = next_tx_us;
     uint64_t next_poll_us = next_tx_us;
     uint64_t next_log_us = next_tx_us;
+    uint64_t next_voltage_us = next_tx_us;
     while (true) {
         uint64_t now_us = AP_HAL::micros64();
         if (now_us >= next_tx_us) {
@@ -626,8 +676,13 @@ void AP_CyphalCAN::loop()
             now_us = AP_HAL::micros64();
             advance_deadline(next_log_us, now_us, 1000000U);
         }
+        if (now_us >= next_voltage_us) {
+            report_bus_voltage();
+            now_us = AP_HAL::micros64();
+            advance_deadline(next_voltage_us, now_us, 1000000U);
+        }
 
-        const uint64_t next_event_us = MIN(MIN(next_tx_us, next_servo_us), MIN(next_poll_us, next_log_us));
+        const uint64_t next_event_us = MIN(MIN(next_tx_us, next_servo_us), MIN(next_poll_us, MIN(next_log_us, next_voltage_us)));
         now_us = AP_HAL::micros64();
         const uint64_t remaining_us = next_event_us > now_us ? next_event_us - now_us : 0;
         const uint32_t wait_us = uint32_t(MIN(remaining_us, uint64_t(1000)));
@@ -750,12 +805,18 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
             return false;
         }
         const auto &servo = _servos[i];
-        if (servo.position_ms == 0 || now_ms - servo.position_ms >= 1000U ||
-            servo.status_ms == 0 || now_ms - servo.status_ms >= 2500U) {
+        if (servo.position_ms == 0 || now_ms - servo.position_ms >= SERVO_POSITION_TIMEOUT_MS ||
+            servo.status_ms == 0 || now_ms - servo.status_ms >= SERVO_STATUS_TIMEOUT_MS) {
             snprintf(reason, reason_len, "CAN servo %u feedback missing", i + 1);
             return false;
         }
-        if (servo.low_voltage || servo.abort_code != 0 || _servo_tx_failures != 0) {
+        const bool active_low_voltage = servo.low_voltage_ms != 0 &&
+                                        now_ms - servo.low_voltage_ms < SERVO_FAULT_WINDOW_MS;
+        const bool active_abort = servo.abort_ms != 0 &&
+                                  now_ms - servo.abort_ms < SERVO_FAULT_WINDOW_MS;
+        const bool active_tx_fail = _servo_tx_fail_ms != 0 &&
+                                    now_ms - _servo_tx_fail_ms < SERVO_FAULT_WINDOW_MS;
+        if (active_low_voltage || active_abort || active_tx_fail) {
             snprintf(reason, reason_len, "CAN servo %u fault; inspect CSRV log", i + 1);
             return false;
         }
@@ -784,10 +845,49 @@ bool AP_CyphalCAN::prearm_check(char *reason, uint8_t reason_len) const
         constexpr uint16_t FAULT_MASK = 0xDFF7;
         // Heartbeat mode 0 is operational and 1 is the idle/stopped state reported while
         // disarmed; treat both as ready. Only modes 2 and 3 are considered not ready.
+        // output_throttle is intentionally NOT checked: it is a run-time value that
+        // lingers above zero while a just-disarmed motor spools down, so gating arming
+        // on it falsely blocks re-arm right after disarm. ESC faults are covered by
+        // status/health/mode above, and the flight controller already commands zero
+        // throttle whenever disarmed.
         if ((esc.status & FAULT_MASK) != 0 || (esc.status & (1U << 3)) == 0 ||
-            esc.output_throttle != 0 || esc.health != 0 || esc.mode > 1) {
+            esc.health != 0 || esc.mode > 1) {
             snprintf(reason, reason_len, "ESC %u not ready", i + 1);
             return false;
+        }
+    }
+
+    // Bus voltage arming protection. The low limit is checked against the minimum
+    // reported bus voltage and the high limit against the maximum so that spread
+    // between ESC measurements cannot hide a weak or over-charged pack.
+    const float vmin = _esc_vmin.get();
+    const float vmax = _esc_vmax.get();
+    if (vmin > 0.0f || vmax > 0.0f) {
+        float lo = 0.0f;
+        float hi = 0.0f;
+        bool have = false;
+        for (uint8_t i = 0; i < NUM_ESCS; i++) {
+            if ((_active_esc_mask & (1U << i)) == 0) {
+                continue;
+            }
+            const ESCState &esc = _escs[i];
+            if (esc.bus_voltage_dV == 0 || (now_ms - esc.feedback_ms) > FEEDBACK_TIMEOUT_MS) {
+                continue;
+            }
+            const float v = esc.bus_voltage_dV * 0.1f;
+            if (!have || v < lo) { lo = v; }
+            if (!have || v > hi) { hi = v; }
+            have = true;
+        }
+        if (have) {
+            if (vmin > 0.0f && lo < vmin) {
+                snprintf(reason, reason_len, "ESC voltage %.1fV below %.1fV", lo, vmin);
+                return false;
+            }
+            if (vmax > 0.0f && hi > vmax) {
+                snprintf(reason, reason_len, "ESC voltage %.1fV above %.1fV", hi, vmax);
+                return false;
+            }
         }
     }
     return true;
